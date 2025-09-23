@@ -1,35 +1,513 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Document</title>
-    <link rel="stylesheet" href="../style.css">
+    <title>적피하기</title>
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+    <style>
+        :root {
+            --color-bg: #F0F4F8;
+            --color-loader: #4ECDC4;
+        }
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background-color: var(--color-bg);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            overflow: hidden;
+        }
+        canvas {
+            background-color: var(--color-bg);
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.08);
+            border-radius: 12px;
+            display: none;
+        }
+        #loader {
+            width: 20px;
+            height: 20px;
+            background-color: var(--color-loader);
+            border-radius: 50%;
+            animation: pulse 1.5s ease-in-out infinite;
+            box-shadow: 0 0 20px rgba(78, 205, 196, 0.7);
+        }
+        @keyframes pulse {
+            0% { transform: scale(0.8); opacity: 0.7; }
+            50% { transform: scale(1.2); opacity: 1; }
+            100% { transform: scale(0.8); opacity: 0.7; }
+        }
+    </style>
 </head>
 <body>
-    hi
+    <div id="loader"></div>
+    <canvas id="gameCanvas"></canvas>
 
-    <!-- 책 아이콘 -->
-    <svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-      <rect x="8" y="8" width="32" height="32" rx="4" fill="#90caf9" stroke="#1976d2" stroke-width="2"/>
-      <rect x="14" y="14" width="20" height="20" rx="2" fill="#fff" stroke="#1976d2" stroke-width="1"/>
-      <line x1="18" y1="18" x2="30" y2="18" stroke="#1976d2" stroke-width="1"/>
-      <line x1="18" y1="22" x2="30" y2="22" stroke="#1976d2" stroke-width="1"/>
-      <line x1="18" y1="26" x2="30" y2="26" stroke="#1976d2" stroke-width="1"/>
-    </svg>
+    <script>
+        // --- Config & Theme ---
+        const WIDTH = 800, HEIGHT = 600;
+        const FPS = 60;
+        const DT = 1 / FPS;
 
-    <!-- 컵 아이콘 -->
-    <svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-      <rect x="14" y="12" width="20" height="24" rx="6" fill="#ffe082" stroke="#ffb300" stroke-width="2"/>
-      <rect x="34" y="18" width="6" height="12" rx="3" fill="#fffde7" stroke="#ffb300" stroke-width="1"/>
-      <ellipse cx="24" cy="36" rx="10" ry="2" fill="#ffb300"/>
-    </svg>
+        const COLOR_BG = "#F0F4F8";
+        const COLOR_PLAYER = "#4ECDC4";
+        const COLOR_ENEMY = "#FF6B6B";
+        const COLOR_TEXT = "#28323C";
+        const COLOR_PARTICLE = "rgba(255, 255, 255, 0.7)";
 
-    <!-- 전구 아이콘 -->
-    <svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-      <ellipse cx="24" cy="22" rx="12" ry="14" fill="#fff176" stroke="#fbc02d" stroke-width="2"/>
-      <rect x="18" y="36" width="12" height="6" rx="2" fill="#bdbdbd" stroke="#616161" stroke-width="1"/>
-      <rect x="20" y="42" width="8" height="2" rx="1" fill="#616161"/>
-    </svg>
+        const PLAYER_RADIUS = 16;
+        const PLAYER_ACC = 2200.0;
+        const PLAYER_DAMPING = 0.9;
+        const PLAYER_MAX_SPEED = 540.0;
+
+        const ENEMY_MIN_RADIUS = 12;
+        const ENEMY_MAX_RADIUS = 28;
+        const ENEMY_BASE_SPEED = [90, 150];
+        const ENEMY_RAMP = 0.025;
+        const SPAWN_COOLDOWN = 0.6;
+
+        const NEAR_MISS_PAD = 6.0;
+        const NEAR_MISS_POP = 0.18;
+        const SHAKE_DECAY = 8.0;
+        const SHAKE_HIT_POWER = 12.0;
+
+        // AI Model Config
+        const ONNX_MODEL_PATH = "model.onnx";
+        const MAX_ENEMIES_OBSERVED = 12;
+        const TIME_NORMALIZER = 300.0;
+
+        // --- Utilities ---
+        const clamp = (val, min, max) => Math.max(min, Math.min(val, max));
+        const random = (min, max) => Math.random() * (max - min) + min;
+        const argMax = (arr) => arr.reduce((iMax, x, i, a) => x > a[iMax] ? i : iMax, 0);
+
+        class Vector2 {
+            constructor(x = 0, y = 0) {
+                this.x = x;
+                this.y = y;
+            }
+            add(v) { this.x += v.x; this.y += v.y; return this; }
+            scale(s) { this.x *= s; this.y *= s; return this; }
+            length() { return Math.sqrt(this.x * this.x + this.y * this.y); }
+            normalize() {
+                const len = this.length();
+                if (len > 0) {
+                    this.x /= len;
+                    this.y /= len;
+                }
+                return this;
+            }
+            copy() { return new Vector2(this.x, this.y); }
+        }
+
+        // --- Game Entities ---
+        class Player {
+            constructor(pos, radius) {
+                this.pos = pos;
+                this.vel = new Vector2();
+                this.acc = new Vector2();
+                this.radius = radius;
+                this.popScale = 0;
+            }
+
+            getAABB() {
+                return {
+                    x: this.pos.x - this.radius,
+                    y: this.pos.y - this.radius,
+                    width: this.radius * 2,
+                    height: this.radius * 2,
+                };
+            }
+
+            integrate() {
+                this.vel.add(this.acc.copy().scale(DT));
+                
+                const speed = this.vel.length();
+                if (speed > PLAYER_MAX_SPEED) {
+                    this.vel.normalize().scale(PLAYER_MAX_SPEED);
+                }
+
+                this.pos.add(this.vel.copy().scale(DT));
+                this.vel.scale(PLAYER_DAMPING);
+                this.acc = new Vector2();
+            }
+
+            keepInBounds() {
+                if (this.pos.x - this.radius < 0) { this.pos.x = this.radius; this.vel.x *= -0.6; }
+                if (this.pos.x + this.radius > WIDTH) { this.pos.x = WIDTH - this.radius; this.vel.x *= -0.6; }
+                if (this.pos.y - this.radius < 0) { this.pos.y = this.radius; this.vel.y *= -0.6; }
+                if (this.pos.y + this.radius > HEIGHT) { this.pos.y = HEIGHT - this.radius; this.vel.y *= -0.6; }
+            }
+        }
+
+        class Enemy {
+            constructor(pos, vel, radius) {
+                this.pos = pos;
+                this.vel = vel;
+                this.radius = radius;
+            }
+            getAABB() {
+                return {
+                    x: this.pos.x - this.radius,
+                    y: this.pos.y - this.radius,
+                    width: this.radius * 2,
+                    height: this.radius * 2,
+                };
+            }
+            update(difficultyScale) {
+                this.pos.add(this.vel.copy().scale(DT * difficultyScale));
+                if (this.pos.x < -this.radius) this.pos.x = WIDTH + this.radius;
+                if (this.pos.x > WIDTH + this.radius) this.pos.x = -this.radius;
+                if (this.pos.y < -this.radius) this.pos.y = HEIGHT + this.radius;
+                if (this.pos.y > HEIGHT + this.radius) this.pos.y = -this.radius;
+            }
+        }
+
+        class Particle {
+            constructor(pos, vel, radius, life) {
+                this.pos = pos;
+                this.vel = vel;
+                this.radius = radius;
+                this.life = life;
+                this.initialLife = life;
+            }
+            update() {
+                this.pos.add(this.vel.copy().scale(DT));
+                this.life -= DT;
+                this.radius = Math.max(0, this.radius - 30 * DT);
+                this.vel.scale(0.98);
+            }
+        }
+
+        // --- Main Game Logic ---
+        const game = {
+            canvas: document.getElementById('gameCanvas'),
+            ctx: null,
+            ortSession: null,
+            isRunning: false,
+            state: {},
+
+            async init() {
+                this.ctx = this.canvas.getContext('2d');
+                this.canvas.width = WIDTH;
+                this.canvas.height = HEIGHT;
+                
+                try {
+                    console.log("Loading ONNX model...");
+                    this.ortSession = await ort.InferenceSession.create(ONNX_MODEL_PATH);
+                    console.log("ONNX model loaded successfully");
+                    document.getElementById('loader').style.display = 'none';
+                    this.canvas.style.display = 'block';
+                    this.start();
+                } catch (e) {
+                    console.error(`Failed to load ONNX model: ${e}`);
+                    document.getElementById('loader').innerText = "Error loading AI model";
+                }
+            },
+
+            reset() {
+                this.state = {
+                    player: new Player(new Vector2(WIDTH / 2, HEIGHT / 2), PLAYER_RADIUS),
+                    enemies: Array.from({ length: 6 }, () => this.spawnEnemy(0)),
+                    particles: [],
+                    runningTime: 0,
+                    score: 0,
+                    bestScore: this.state.bestScore || 0,
+                    alive: true,
+                    spawnTimer: 0,
+                    difficulty: 1,
+                    shake: 0,
+                    nearBonus: 0,
+                };
+            },
+
+            start() {
+                this.reset();
+                this.isRunning = true;
+                requestAnimationFrame(this.gameLoop.bind(this));
+            },
+
+            // --- AI Observation & Action ---
+            getObservation() {
+                const s = this.state;
+                const obs = new Float32Array(66);
+
+                const normalizePos = (x, y) => [(x / (WIDTH / 2.0)) - 1.0, (y / (HEIGHT / 2.0)) - 1.0];
+                const normalizeVel = (vx, vy) => [vx / PLAYER_MAX_SPEED, vy / PLAYER_MAX_SPEED];
+                
+                // Player state (4 dims)
+                const [px, py] = normalizePos(s.player.pos.x, s.player.pos.y);
+                const [pvx, pvy] = normalizeVel(s.player.vel.x, s.player.vel.y);
+                obs[0] = clamp(px, -1, 1);
+                obs[1] = clamp(py, -1, 1);
+                obs[2] = clamp(pvx, -1, 1);
+                obs[3] = clamp(pvy, -1, 1);
+                
+                // Game state (2 dims)
+                obs[4] = clamp(s.runningTime / TIME_NORMALIZER, 0, 1);
+                obs[5] = clamp(s.nearBonus / 20.0, 0, 1);
+                
+                // Sort enemies by distance
+                const sortedEnemies = s.enemies.slice().sort((a, b) =>
+                    a.pos.copy().add(s.player.pos.copy().scale(-1)).length() -
+                    b.pos.copy().add(s.player.pos.copy().scale(-1)).length()
+                );
+
+                // N nearest enemies (12 * 5 = 60 dims)
+                for (let i = 0; i < MAX_ENEMIES_OBSERVED; i++) {
+                    const offset = 6 + i * 5;
+                    if (i < sortedEnemies.length) {
+                        const e = sortedEnemies[i];
+                        const [ex, ey] = normalizePos(e.pos.x, e.pos.y);
+                        const [evx, evy] = normalizeVel(e.vel.x, e.vel.y);
+                        const erad = (e.radius - ENEMY_MIN_RADIUS) / (ENEMY_MAX_RADIUS - ENEMY_MIN_RADIUS);
+                        
+                        obs[offset]     = clamp(ex, -1, 1);
+                        obs[offset + 1] = clamp(ey, -1, 1);
+                        obs[offset + 2] = clamp(evx, -1, 1);
+                        obs[offset + 3] = clamp(evy, -1, 1);
+                        obs[offset + 4] = clamp(erad, 0, 1);
+                    } else {
+                        obs.fill(0.0, offset, offset + 5);
+                    }
+                }
+                return obs;
+            },
+
+            async getAction() {
+                try {
+                    const obsData = this.getObservation();
+                    const obsTensor = new ort.Tensor('float32', obsData, [1, 66]);
+                    const feeds = { 'observation': obsTensor };
+                    const results = await this.ortSession.run(feeds);
+                    return argMax(results.action.data);
+                } catch (error) {
+                    console.error('Error getting action:', error);
+                    return 0;
+                }
+            },
+            
+            applyAction(action) {
+                const move = new Vector2();
+                if (action === 1) move.y = -1;      // Up
+                else if (action === 2) move.y = 1;  // Down
+                else if (action === 3) move.x = -1; // Left
+                else if (action === 4) move.x = 1;  // Right
+                else if (action === 5) { move.x = -1; move.y = -1; } // Up-Left
+                else if (action === 6) { move.x = 1;  move.y = -1; } // Up-Right
+                else if (action === 7) { move.x = -1; move.y = 1;  } // Down-Left
+                else if (action === 8) { move.x = 1;  move.y = 1;  } // Down-Right
+                
+                if(move.length() > 0) move.normalize();
+                this.state.player.acc.add(move.scale(PLAYER_ACC));
+            },
+
+            update() {
+                const s = this.state;
+                if (!s.alive) return;
+
+                s.player.integrate();
+                s.player.keepInBounds();
+                s.runningTime += DT;
+                s.difficulty = 1.0 + ENEMY_RAMP * s.runningTime;
+                s.enemies.forEach(e => e.update(s.difficulty));
+
+                s.spawnTimer -= DT;
+                const currentCooldown = Math.max(0.26, SPAWN_COOLDOWN - s.runningTime * 0.02);
+                if (s.spawnTimer <= 0) {
+                    s.enemies.push(this.spawnEnemy(s.runningTime));
+                    if (s.enemies.length > 28) s.enemies.shift();
+                    s.spawnTimer = currentCooldown;
+                }
+
+                s.particles = s.particles.filter(p => p.life > 0 && p.radius > 0);
+                s.particles.forEach(p => p.update());
+
+                const pbox = s.player.getAABB();
+                let collided = false;
+                let gotNearMiss = false;
+                for (const e of s.enemies) {
+                    const ebox = e.getAABB();
+                    if (this.aabbOverlap(pbox, ebox)) {
+                        collided = true;
+                        break;
+                    }
+                    if (this.nearMiss(pbox, ebox, NEAR_MISS_PAD)) {
+                        gotNearMiss = true;
+                    }
+                }
+                
+                if (collided) {
+                    s.alive = false;
+                    s.shake += SHAKE_HIT_POWER;
+                    this.emitPop(s.player.pos, 1.8);
+                    s.bestScore = Math.max(s.bestScore, s.score);
+                } else {
+                    s.score += DT * (1.0 + 0.05 * s.enemies.length) * (1.0 + 0.08 * s.nearBonus);
+                    if (gotNearMiss) {
+                        s.player.popScale = Math.min(0.35, s.player.popScale + NEAR_MISS_POP);
+                        s.nearBonus = Math.min(20, s.nearBonus + 1);
+                        this.emitPop(s.player.pos, 0.6);
+                    } else if (s.runningTime > 1.5 && Math.random() < 0.02) {
+                        s.nearBonus = Math.max(0, s.nearBonus - 1);
+                    }
+                }
+                
+                s.player.popScale = Math.max(0, s.player.popScale - 3.5 * DT);
+                s.shake = Math.max(0, s.shake - SHAKE_DECAY * DT);
+            },
+
+            spawnEnemy(time) {
+                const side = ['left', 'right', 'top', 'bottom'][Math.floor(random(0, 4))];
+                const r = random(ENEMY_MIN_RADIUS, ENEMY_MAX_RADIUS);
+                const baseMin = ENEMY_BASE_SPEED[0] + time * 5;
+                const baseMax = ENEMY_BASE_SPEED[1] + time * 9;
+                const speed = random(baseMin, baseMax);
+
+                let x, y, dir;
+                if (side === 'left')      { x = -r; y = random(0, HEIGHT); dir = new Vector2(1, random(-0.6, 0.6)); }
+                else if (side === 'right') { x = WIDTH + r; y = random(0, HEIGHT); dir = new Vector2(-1, random(-0.6, 0.6)); }
+                else if (side === 'top')   { x = random(0, WIDTH); y = -r; dir = new Vector2(random(-0.6, 0.6), 1); }
+                else                       { x = random(0, WIDTH); y = HEIGHT + r; dir = new Vector2(random(-0.6, 0.6), -1); }
+
+                const vel = dir.normalize().scale(speed);
+                return new Enemy(new Vector2(x, y), vel, r);
+            },
+
+            emitPop(origin, strength = 1.0) {
+                const count = Math.floor(10 + 14 * strength);
+                for (let i = 0; i < count; i++) {
+                    const angle = random(0, Math.PI * 2);
+                    const speed = random(120, 320) * strength;
+                    const vel = new Vector2(Math.cos(angle), Math.sin(angle)).scale(speed);
+                    this.state.particles.push(new Particle(
+                        origin.copy(), vel, random(2, 4), random(0.25, 0.5)
+                    ));
+                }
+            },
+            
+            aabbOverlap(a, b) {
+                return a.x < b.x + b.width && a.x + a.width > b.x &&
+                       a.y < b.y + b.height && a.y + a.height > b.y;
+            },
+            
+            nearMiss(a, b, pad) {
+                const expandedA = {
+                    x: a.x - pad, y: a.y - pad,
+                    width: a.width + pad * 2, height: a.height + pad * 2,
+                };
+                return this.aabbOverlap(expandedA, b) && !this.aabbOverlap(a, b);
+            },
+            
+            draw() {
+                const { ctx, state: s } = this;
+                ctx.clearRect(0, 0, WIDTH, HEIGHT);
+                
+                let camX = 0, camY = 0;
+                if (s.shake > 0) {
+                    const angle = random(0, Math.PI * 2);
+                    const r = random(0, s.shake);
+                    camX = Math.cos(angle) * r;
+                    camY = Math.sin(angle) * r;
+                }
+                ctx.save();
+                ctx.translate(camX, camY);
+
+                s.particles.forEach(p => {
+                    const alpha = clamp(p.life / p.initialLife, 0, 1);
+                    ctx.globalAlpha = alpha * 0.7;
+                    this.drawCircle(p.pos.x, p.pos.y, p.radius, COLOR_PARTICLE);
+                });
+                ctx.globalAlpha = 1;
+                
+                s.enemies.forEach(e => {
+                    this.drawShadow(e.pos.x, e.pos.y, e.radius);
+                    this.drawCircle(e.pos.x, e.pos.y, e.radius, COLOR_ENEMY);
+                });
+                
+                const pRadius = s.player.radius * (1 + s.player.popScale);
+                this.drawShadow(s.player.pos.x, s.player.pos.y, pRadius);
+                this.drawCircle(s.player.pos.x, s.player.pos.y, pRadius, COLOR_PLAYER);
+                
+                if (s.player.vel.length() > 1) {
+                    const eyePos = s.player.pos.copy().add(s.player.vel.copy().normalize().scale(pRadius * 0.5));
+                    this.drawCircle(eyePos.x, eyePos.y, Math.max(2, pRadius / 6), 'rgba(255, 255, 255, 0.9)');
+                }
+                
+                ctx.restore();
+                this.drawUI();
+            },
+
+            drawCircle(x, y, r, color) {
+                this.ctx.beginPath();
+                this.ctx.arc(x, y, r, 0, Math.PI * 2);
+                this.ctx.fillStyle = color;
+                this.ctx.fill();
+            },
+            
+            drawShadow(x, y, r) {
+                this.ctx.beginPath();
+                this.ctx.arc(x, y + 2, r, 0, Math.PI * 2);
+                this.ctx.fillStyle = 'rgba(0, 0, 0, 0.1)';
+                this.ctx.fill();
+            },
+            
+            drawUI() {
+                const { ctx, state: s } = this;
+                ctx.fillStyle = COLOR_TEXT;
+                ctx.font = "24px -apple-system, BlinkMacSystemFont, sans-serif";
+                ctx.textAlign = "center";
+                ctx.fillText(Math.floor(s.score).toLocaleString(), WIDTH / 2, 40);
+
+                if (!s.alive) {
+                    ctx.fillStyle = 'rgba(240, 244, 248, 0.85)';
+                    ctx.fillRect(0, 0, WIDTH, HEIGHT);
+                    
+                    ctx.fillStyle = COLOR_TEXT;
+                    ctx.font = "bold 60px -apple-system, BlinkMacSystemFont, sans-serif";
+                    ctx.fillText("Game Over", WIDTH / 2, HEIGHT / 2 - 20);
+                    
+                    ctx.font = "24px -apple-system, BlinkMacSystemFont, sans-serif";
+                    ctx.fillText(`Best: ${Math.floor(s.bestScore).toLocaleString()}`, WIDTH / 2, HEIGHT / 2 + 30);
+
+                    ctx.font = "20px -apple-system, BlinkMacSystemFont, sans-serif";
+                    ctx.fillText("Restarting...", WIDTH / 2, HEIGHT / 2 + 80);
+                }
+            },
+            
+            gameOverTimer: null,
+            async gameLoop() {
+                if (!this.isRunning) return;
+                
+                try {
+                    const action = await this.getAction();
+                    
+                    if (this.state.alive) {
+                        this.applyAction(action);
+                        this.update();
+                    }
+                    
+                    this.draw();
+                    
+                    if (!this.state.alive && !this.gameOverTimer) {
+                        this.gameOverTimer = setTimeout(() => {
+                            this.reset();
+                            this.gameOverTimer = null;
+                        }, 3000);
+                    }
+                } catch (error) {
+                    console.error('Game loop error:', error);
+                }
+
+                requestAnimationFrame(this.gameLoop.bind(this));
+            }
+        };
+
+        game.init();
+    </script>
 </body>
 </html>
